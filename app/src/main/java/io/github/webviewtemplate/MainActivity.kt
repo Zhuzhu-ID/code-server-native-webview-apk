@@ -1,5 +1,11 @@
 package io.github.webviewtemplate
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONObject
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
@@ -134,6 +140,88 @@ class MainActivity : AppCompatActivity() {
             applyImmersiveMode()
         }
     }
+ private fun setupNativeClipboard() {
+    val allowedOrigins = setOf("http://127.0.0.1:8080")
+
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        Log.e(TAG, "WebMessageListener is not supported")
+        return
+    }
+
+    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+
+    WebViewCompat.addWebMessageListener(
+        webView,
+        "SenzjuClipboard",
+        allowedOrigins
+    ) { _, message, sourceOrigin, isMainFrame, replyProxy ->
+
+        if (!isMainFrame || sourceOrigin.toString() != "http://127.0.0.1:8080") {
+            return@addWebMessageListener
+        }
+
+        try {
+            val request = JSONObject(message.data ?: return@addWebMessageListener)
+            val id = request.optString("id")
+            val action = request.optString("action")
+
+            val response = JSONObject().put("id", id)
+
+            when (action) {
+                "read" -> {
+                    val value = if (clipboard.hasPrimaryClip()) {
+                        clipboard.primaryClip
+                            ?.getItemAt(0)
+                            ?.coerceToText(this)
+                            ?.toString() ?: ""
+                    } else {
+                        ""
+                    }
+
+                    response.put("ok", true)
+                    response.put("text", value)
+                }
+
+                "write" -> {
+                    val value = request.optString("text")
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText("Senzju Code", value)
+                    )
+                    response.put("ok", true)
+                }
+
+                else -> {
+                    response.put("ok", false)
+                    response.put("error", "Unknown clipboard action")
+                }
+            }
+
+            replyProxy.postMessage(response.toString())
+        } catch (error: Exception) {
+            Log.e(TAG, "Clipboard operation failed", error)
+            replyProxy.postMessage(
+                JSONObject()
+                    .put("id", "")
+                    .put("ok", false)
+                    .put("error", "Clipboard operation failed")
+                    .toString()
+            )
+        }
+    }
+
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+        Log.e(TAG, "Document start script is not supported")
+        return
+    }
+
+    WebViewCompat.addDocumentStartJavaScript(
+        webView,
+        CLIPBOARD_BRIDGE_JS,
+        allowedOrigins
+    )
+
+    Log.d(TAG, "Native clipboard bridge initialized")
+}
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -291,6 +379,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        setupNativeClipboard()
         webView.loadUrl(HOME_URL)
         // A recreated activity may already have a request in flight; its result is redelivered.
         if (savedInstanceState == null) {
@@ -465,6 +554,65 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
+private const val CLIPBOARD_BRIDGE_JS = """
+    (() => {
+        if (!window.SenzjuClipboard) return;
+
+        const pending = new Map();
+        let nextId = 0;
+
+        window.SenzjuClipboard.addEventListener("message", (event) => {
+            try {
+                const response = JSON.parse(event.data);
+                const callback = pending.get(response.id);
+
+                if (!callback) return;
+
+                pending.delete(response.id);
+
+                if (response.ok) {
+                    callback.resolve(response.text ?? "");
+                } else {
+                    callback.reject(
+                        new Error(response.error || "Clipboard failed")
+                    );
+                }
+            } catch (error) {
+                console.error("Senzju clipboard response error", error);
+            }
+        });
+
+        function request(action, text = "") {
+            return new Promise((resolve, reject) => {
+                const id = String(++nextId);
+
+                pending.set(id, { resolve, reject });
+
+                window.SenzjuClipboard.postMessage(
+                    JSON.stringify({ id, action, text })
+                );
+            });
+        }
+
+        const clipboard = {
+            readText() {
+                return request("read");
+            },
+            writeText(text) {
+                return request("write", String(text));
+            }
+        };
+
+        try {
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: clipboard
+            });
+        } catch (error) {
+            console.error("Unable to install clipboard API", error);
+        }
+    })();
+"""
         private const val TAG = "WebViewTemplate"
         private const val HOME_URL = BuildConfig.HOME_URL
         private const val PAGE_BACKGROUND_JS = """
